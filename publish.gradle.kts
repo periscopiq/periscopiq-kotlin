@@ -22,7 +22,7 @@ mavenPublishing {
     pom {
         name.set("PeriscopIQ Android SDK")
         description.set("Privacy-first product analytics SDK for Android.")
-        url.set("https://github.com/sioakim/periscopiq.com")
+        url.set("https://github.com/periscopiq/periscopiq-kotlin")
         licenses {
             license {
                 name.set("MIT License")
@@ -36,9 +36,9 @@ mavenPublishing {
             }
         }
         scm {
-            url.set("https://github.com/sioakim/periscopiq.com")
-            connection.set("scm:git:git://github.com/sioakim/periscopiq.com.git")
-            developerConnection.set("scm:git:ssh://git@github.com/sioakim/periscopiq.com.git")
+            url.set("https://github.com/periscopiq/periscopiq-kotlin")
+            connection.set("scm:git:git://github.com/periscopiq/periscopiq-kotlin.git")
+            developerConnection.set("scm:git:ssh://git@github.com/periscopiq/periscopiq-kotlin.git")
         }
     }
 }

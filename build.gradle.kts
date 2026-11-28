@@ -16,5 +16,5 @@ dependencies {
 
 tasks.test {
     useJUnit()
-    systemProperty("conformance.scenarios", rootProject.file("../../packages/conformance/scenarios.json").absolutePath)
+    systemProperty("conformance.scenarios", rootProject.file("conformance/scenarios.json").absolutePath)
 }

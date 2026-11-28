@@ -1,23 +1,39 @@
 # PeriscopIQ Android SDK
 
-The Android SDK lives here as a Kotlin/JVM artifact so it can be consumed by Android apps without
+PeriscopIQ is privacy-first app analytics. Zero-ID is the default mode; an optional Anonymous Cohort
+mode is available. Documentation: https://docs.periscopiq.com
+
+Status: not yet published to Maven Central. Build from source (below).
+
+The Android SDK is a Kotlin/JVM artifact so it can be consumed by Android apps without
 adding an Android runtime dependency. It uses Kotlin coroutines for its bounded, in-memory event
 buffer and batching. It has no SharedPreferences, file, advertising-ID, or device-ID integration.
 The host app owns persisted opt-out preferences and any identity used for Cohort mode.
 
-## Local development and conformance
+## Install from source
 
-From the repository root, with Gradle and a JDK 17+ installed:
+Requires JDK 17+. Clone, then publish to your local Maven repository:
 
 ```sh
-gradle --offline -p sdks/kotlin test
+git clone https://github.com/periscopiq/periscopiq-kotlin
+cd periscopiq-kotlin
+./gradlew build
 ```
 
-`ConformanceTest` reads `packages/conformance/scenarios.json` directly and exercises its batching,
-retry, timeout, retry-limit, opt-out, privacy-mode and payload-validity cases with an in-memory
-transport. It never contacts ingest. The shared vectors in `docs/sdk/spec.md` are also used to
-verify Cohort hashing. The SDK's Android instrumentation storage guard is in `sample/src/androidTest`
-and can be run after the artifact is available from Maven Central.
+The coordinates intended for release are `com.periscopiq:android-sdk:0.1.0`; they do not resolve yet.
+See the source in `src/main/kotlin/com/periscopiq/android/PeriscopIQ.kt` and
+`src/test/kotlin/.../QuickstartExampleTest.kt` for minimal usage.
+
+## Tests
+
+```sh
+./gradlew test
+```
+
+`ConformanceTest` reads `conformance/scenarios.json` (a vendored copy of the shared cross-SDK scenarios)
+and exercises batching, retry, timeout, retry-limit, opt-out, privacy-mode and payload-validity cases
+with an in-memory transport. It never contacts ingest. The Android instrumentation storage guard is in
+`sample/src/androidTest` and is not run in CI.
 
 ## Android process lifecycle
 
@@ -38,12 +54,11 @@ tests. The default `testMode` follows `debugBuild`, independently of the environ
 
 ## Sample and release
 
-`sample/` is a consumer app configured to resolve
-`com.periscopiq:android-sdk:0.1.0` from Maven Central; it intentionally depends on the published
-coordinate rather than a local project substitution. It becomes resolvable after the first owner
-release.
+`sample/` is a consumer app configured to resolve `com.periscopiq:android-sdk:0.1.0` from Maven Central;
+it will only resolve after the first release, which has not happened yet. Publishing configuration is in
+`publish.gradle.kts` and needs Maven Central credentials and signing keys supplied by the maintainers;
+none are included here.
 
-The manual publish workflow is disabled unless the repository variable
-`ANDROID_SDK_PUBLISH_ENABLED` is exactly `true`. Maven Central account credentials and signing
-material must be configured as GitHub Actions secrets before enabling it. This checkout does not
-publish artifacts or contain signing credentials.
+## License
+
+MIT, Copyright (c) 2026 PeriscopIQ. See `LICENSE`.
