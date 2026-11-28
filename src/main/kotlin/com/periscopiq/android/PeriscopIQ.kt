@@ -1,0 +1,639 @@
+package com.periscopiq.android
+
+import java.net.HttpURLConnection
+import java.io.IOException
+import java.net.URI
+import java.net.URL
+import java.security.MessageDigest
+import java.text.ParseException
+import java.text.SimpleDateFormat
+import java.util.TimeZone
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.abs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+public const val SDK_VERSION: String = "0.1.0"
+private const val DEFAULT_ENDPOINT = "https://ingest.periscopiq.com/v1/ingest"
+private const val MAX_BATCH_BYTES = 64 * 1024
+private const val MAX_EVENTS = 100
+private const val MAX_QUEUE_BATCHES = 10
+private const val MAX_EVENT_BYTES_ESTIMATE = 8 * 1024
+private const val MAX_ATTEMPTS = 5
+private val APP_ID = Regex("^app_[A-Za-z0-9_-]{8,64}$")
+private val EVENT_NAME = Regex("^[a-z][a-z0-9_.]{0,63}$")
+private val LOCALE_LANGUAGE = Regex("^[a-z]{2,3}$")
+private val LOCALE_REGION = Regex("^[A-Z]{2}$")
+private val SEMVER = Regex(
+    "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+)
+
+internal fun normalizeDeviceLocale(locale: Locale = Locale.getDefault()): String {
+    val language = locale.language.lowercase(Locale.ROOT)
+    if (!LOCALE_LANGUAGE.matches(language)) return "und"
+    val region = locale.country.uppercase(Locale.ROOT)
+    return if (LOCALE_REGION.matches(region)) "$language-$region" else language
+}
+
+public enum class PrivacyMode(public val wireValue: String) {
+    ZERO_ID("zero_id"),
+    COHORT("cohort"),
+}
+
+public enum class Environment(public val wireValue: String) {
+    PRODUCTION("production"),
+    TESTFLIGHT("testflight"),
+    DEBUG("debug"),
+}
+
+public enum class DeviceClass(public val wireValue: String) {
+    PHONE("phone"),
+    TABLET("tablet"),
+    DESKTOP("desktop"),
+    TV("tv"),
+    WATCH("watch"),
+    HEADSET("headset"),
+}
+
+public data class AndroidSdkConfig(
+    val appId: String,
+    val ingestKey: String,
+    val appVersion: String,
+    val environment: Environment = Environment.PRODUCTION,
+    val privacyMode: PrivacyMode = PrivacyMode.ZERO_ID,
+    val endpoint: String = DEFAULT_ENDPOINT,
+    val batchSize: Int = 25,
+    val flushIntervalSeconds: Int = 30,
+    val locale: String = normalizeDeviceLocale(),
+    val osMajor: Int,
+    val deviceClass: DeviceClass,
+    val clientSalt: String = "",
+    val debug: Boolean = false,
+    val debugBuild: Boolean,
+    val instrumentationTest: Boolean = false,
+    val testMode: Boolean = debugBuild,
+    val diagnostic: (String) -> Unit = {},
+) {
+    init {
+        require(APP_ID.matches(appId)) { "invalid appId" }
+        require(ingestKey.isNotBlank()) { "ingestKey required" }
+        require(SEMVER.matches(appVersion)) { "invalid appVersion" }
+        val parsedEndpoint = URI(endpoint)
+        require(parsedEndpoint.scheme == "https" && parsedEndpoint.userInfo == null) {
+            "endpoint must be HTTPS without embedded credentials"
+        }
+        require(parsedEndpoint.path == "/v1/ingest") { "endpoint must target /v1/ingest" }
+        require(parsedEndpoint.rawQuery == null && parsedEndpoint.rawFragment == null) {
+            "endpoint must not contain a query or fragment"
+        }
+        require(batchSize in 1..MAX_EVENTS) { "batchSize must be between 1 and $MAX_EVENTS" }
+        require(flushIntervalSeconds in 1..600) { "flushIntervalSeconds must be between 1 and 600" }
+        require(osMajor in 0..999) { "invalid osMajor" }
+        require(Regex("^[a-z]{2,3}(?:-[A-Za-z]{2,4}){0,3}$").matches(locale)) {
+            "invalid locale"
+        }
+        require(clientSalt.length <= 64) { "clientSalt must be at most 64 characters" }
+    }
+
+    internal val captureOnly: Boolean
+        get() = debug || debugBuild || instrumentationTest
+}
+
+public data class IngestResponse(
+    val status: Int,
+    val retryAfter: String? = null,
+)
+
+public interface IngestTransport {
+    public suspend fun send(
+        endpoint: String,
+        ingestKey: String,
+        idempotencyKey: String,
+        body: String,
+    ): IngestResponse
+}
+
+public class HttpIngestTransport : IngestTransport {
+    override suspend fun send(
+        endpoint: String,
+        ingestKey: String,
+        idempotencyKey: String,
+        body: String,
+    ): IngestResponse = withContext(Dispatchers.IO) {
+        val connection = URL(endpoint).openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 10_000
+            connection.readTimeout = 10_000
+            connection.instanceFollowRedirects = false
+            connection.doOutput = true
+            connection.setRequestProperty("Authorization", "Bearer $ingestKey")
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setRequestProperty("Idempotency-Key", idempotencyKey)
+            connection.outputStream.use { output ->
+                output.write(body.toByteArray(Charsets.UTF_8))
+            }
+            IngestResponse(
+                status = connection.responseCode,
+                retryAfter = connection.getHeaderField("Retry-After"),
+            )
+        } finally {
+            connection.disconnect()
+        }
+    }
+}
+
+private data class Event(
+    val type: String,
+    val name: String,
+    val ts: Long,
+    val params: Map<String, Any>? = null,
+    val value: Any? = null,
+    val unit: String? = null,
+    val durationBucket: String? = null,
+    val viewsBucket: String? = null,
+    val features: List<String>? = null,
+    val cohortHash: String? = null,
+)
+
+private data class Batch(val body: String, val idempotencyKey: String)
+
+/**
+ * Android-compatible SDK core. It does not access Android identifiers or durable storage.
+ * The host app owns persisted opt-out preferences and any Cohort identity source.
+ */
+public class PeriscopIQ(
+    private val config: AndroidSdkConfig,
+    private val transport: IngestTransport = HttpIngestTransport(),
+    private val wait: suspend (Long) -> Unit = { delay(it) },
+    private val jitter: (Long) -> Long = { upperBound -> kotlin.random.Random.nextLong(upperBound + 1) },
+) : AutoCloseable {
+    public companion object {
+        @JvmStatic
+        public fun configure(
+            config: AndroidSdkConfig,
+            transport: IngestTransport = HttpIngestTransport(),
+        ): PeriscopIQ = PeriscopIQ(config, transport)
+    }
+
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val eventLock = Any()
+    private val flushLock = Mutex()
+    private val events = ArrayList<Event>()
+    @Volatile
+    private var optedOut = false
+    @Volatile
+    private var stopped = false
+    @Volatile
+    private var effectiveBatchSize = config.batchSize
+    private var flushJob: Job? = null
+    private var cohortIdentifier: String? = null
+    private var sessionStartedAt: Long? = null
+    private var sessionViewCount = 0
+    private val sessionFeatures = LinkedHashSet<String>()
+    private val sessionInfoNames = HashSet<String>()
+
+    init {
+        if (config.privacyMode == PrivacyMode.COHORT) {
+            cohortIdentifier = "android:${config.appVersion}"
+        }
+        flushJob = scope.launch {
+            while (isActive) {
+                delay(config.flushIntervalSeconds * 1_000L)
+                flushInBackground()
+            }
+        }
+    }
+
+    public fun view(name: String, ts: Long? = null, params: Map<String, Any>? = null) {
+        if (!record("view", name, ts, params)) return
+        synchronized(eventLock) {
+            if (sessionStartedAt != null) sessionViewCount += 1
+        }
+    }
+
+    public fun feature(name: String, ts: Long? = null, params: Map<String, Any>? = null) {
+        if (!record("feature", name, ts, params)) return
+        synchronized(eventLock) {
+            if (sessionStartedAt != null && sessionFeatures.size < 20) sessionFeatures.add(name)
+        }
+    }
+
+    public fun event(name: String, ts: Long? = null, params: Map<String, Any>? = null) {
+        record("event", name, ts, params)
+    }
+
+    public fun value(
+        name: String,
+        value: Double,
+        unit: String? = null,
+        ts: Long? = null,
+        params: Map<String, Any>? = null,
+    ) {
+        if (!validName(name)) return invalid("bad name")
+        if (!validNumber(value)) return invalid("bad value")
+        if (unit != null && !Regex("^[a-z][a-z0-9_]{0,15}$").matches(unit)) {
+            return invalid("bad unit")
+        }
+        val validatedParams = checkedParams(params)
+        if (params != null && validatedParams == null) return
+        val eventTs = timestamp(ts) ?: return
+        enqueue(
+            Event(
+                "value",
+                name,
+                eventTs,
+                validatedParams,
+                value,
+                unit,
+                cohortHash = cohortHash(),
+            ),
+        )
+    }
+
+    public fun info(name: String, value: Any, ts: Long? = null) {
+        val valid = when (value) {
+            is Boolean -> true
+            is String -> Regex("^[a-z0-9][a-z0-9_.-]{0,31}$").matches(value)
+            else -> false
+        }
+        if (!valid) return invalid("bad info value")
+        if (!validName(name)) return invalid("bad name")
+        val eventTs = timestamp(ts) ?: return
+        synchronized(eventLock) {
+            if (optedOut || stopped) return
+            if (sessionStartedAt != null && !sessionInfoNames.add(name)) return
+        }
+        enqueue(Event("info", name, eventTs, value = value, cohortHash = cohortHash()))
+    }
+
+    public fun setUserIdentifier(identifier: String?) {
+        check(config.privacyMode == PrivacyMode.COHORT) {
+            "setUserIdentifier is available only in Cohort mode"
+        }
+        require(identifier == null || identifier.isNotEmpty()) { "identifier must not be empty" }
+        synchronized(eventLock) {
+            cohortIdentifier = identifier ?: "android:${config.appVersion}"
+        }
+    }
+
+    /** Call on the Android process foreground transition; all session state stays in memory. */
+    public fun onProcessForeground() {
+        synchronized(eventLock) {
+            if (sessionStartedAt != null) endSessionLocked()
+            sessionStartedAt = System.nanoTime()
+            sessionViewCount = 0
+            sessionFeatures.clear()
+            sessionInfoNames.clear()
+        }
+    }
+
+    /** Call on the Android process background transition to close the session and flush it. */
+    public suspend fun onProcessBackground() {
+        synchronized(eventLock) {
+            if (sessionStartedAt != null) endSessionLocked()
+        }
+        flush()
+    }
+
+    public suspend fun flush() {
+        if (config.captureOnly || optedOut || stopped) return
+        flushLock.withLock {
+            while (!optedOut && !stopped) {
+                val batch = synchronized(eventLock) { takeBatch() } ?: return
+                val accepted = send(batch)
+                if (!accepted) continue
+            }
+        }
+    }
+
+    public fun optOut() {
+        optedOut = true
+        synchronized(eventLock) {
+            events.clear()
+            sessionStartedAt = null
+            sessionViewCount = 0
+            sessionFeatures.clear()
+            sessionInfoNames.clear()
+        }
+    }
+
+    public fun optIn() {
+        optedOut = false
+    }
+
+    override fun close() {
+        flushJob?.cancel()
+        scope.coroutineContext[Job]?.cancel()
+    }
+
+    private fun record(type: String, name: String, ts: Long?, params: Map<String, Any>?): Boolean {
+        if (!validName(name) || name.startsWith("app.")) {
+            invalid("bad name")
+            return false
+        }
+        val validatedParams = checkedParams(params)
+        if (params != null && validatedParams == null) return false
+        val eventTs = timestamp(ts) ?: return false
+        return enqueue(Event(type, name, eventTs, validatedParams, cohortHash = cohortHash()))
+    }
+
+    private fun timestamp(explicit: Long?): Long? {
+        val current = explicit ?: (System.currentTimeMillis() / 60_000L) * 60L
+        if (current < 0 || current > 253_402_300_799L || current % 60L != 0L) {
+            invalid("bad timestamp")
+            return null
+        }
+        return current
+    }
+
+    private fun checkedParams(params: Map<String, Any>?): Map<String, Any>? {
+        if (params == null) return null
+        if (params.size > 10 || params.any { (key, value) ->
+                !Regex("^[A-Za-z][A-Za-z0-9_.-]{0,31}$").matches(key) ||
+                    when (value) {
+                        is String -> value.length > 100
+                        is Boolean -> false
+                        is Number -> !validNumber(value.toDouble())
+                        else -> true
+                    }
+            }) {
+            invalid("bad params")
+            return null
+        }
+        return params
+    }
+
+    private fun enqueue(event: Event): Boolean {
+        synchronized(eventLock) {
+            if (optedOut || stopped) return false
+            events.add(event)
+            val maxEvents = minOf(
+                effectiveBatchSize * (MAX_QUEUE_BATCHES - 1),
+                (MAX_BATCH_BYTES / MAX_EVENT_BYTES_ESTIMATE) * (MAX_QUEUE_BATCHES - 1),
+            )
+            if (events.size > maxEvents) events.subList(0, events.size - maxEvents).clear()
+            if (!config.captureOnly && !optedOut && events.size >= effectiveBatchSize) {
+                scope.launch { flushInBackground() }
+            }
+            return true
+        }
+    }
+
+    private suspend fun flushInBackground() {
+        try {
+            flush()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            config.diagnostic("background flush failed")
+        }
+    }
+
+    private fun takeBatch(): Batch? {
+        if (events.isEmpty()) return null
+        var count = minOf(events.size, effectiveBatchSize, MAX_EVENTS)
+        var body = payload(events.take(count))
+        while (count > 1 && body.toByteArray(Charsets.UTF_8).size > MAX_BATCH_BYTES) {
+            count -= 1
+            body = payload(events.take(count))
+        }
+        if (body.toByteArray(Charsets.UTF_8).size > MAX_BATCH_BYTES) {
+            events.removeAt(0)
+            invalid("event exceeds batch byte limit")
+            return takeBatch()
+        }
+        events.subList(0, count).clear()
+        return Batch(body, UUID.randomUUID().toString())
+    }
+
+    private suspend fun send(batch: Batch): Boolean {
+        for (attempt in 1..MAX_ATTEMPTS) {
+            if (optedOut || stopped) return false
+            val response = try {
+                transport.send(config.endpoint, config.ingestKey, batch.idempotencyKey, batch.body)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: IOException) {
+                if (attempt == MAX_ATTEMPTS) {
+                    invalid("batch dropped after transport failures")
+                    return false
+                }
+                wait(retryDelay(attempt))
+                continue
+            }
+            when {
+                response.status == 202 -> return true
+                response.status == 401 -> {
+                    stopped = true
+                    invalid("ingest key rejected")
+                    return false
+                }
+                response.status == 429 && attempt < MAX_ATTEMPTS -> {
+                    wait(retryAfterMs(response.retryAfter) ?: retryDelay(attempt))
+                }
+                response.status >= 500 && attempt < MAX_ATTEMPTS -> wait(retryDelay(attempt))
+                response.status == 413 -> {
+                    effectiveBatchSize = maxOf(1, effectiveBatchSize / 2)
+                    invalid("batch rejected as too large")
+                    return false
+                }
+                else -> {
+                    invalid("batch rejected with HTTP ${response.status}")
+                    return false
+                }
+            }
+        }
+        return false
+    }
+
+    private fun retryDelay(attempt: Int): Long {
+        val upperBound = minOf(500L * (1L shl (attempt - 1)), 30_000L)
+        return jitter(upperBound).coerceIn(0L, upperBound)
+    }
+
+    private fun retryAfterMs(value: String?): Long? {
+        if (value == null) return null
+        value.toLongOrNull()?.let { seconds ->
+            if (seconds >= 0) return seconds * 1_000L
+        }
+        return try {
+            val dateFormat = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+            dateFormat.timeZone = TimeZone.getTimeZone("GMT")
+            (dateFormat.parse(value)?.time ?: return null) - System.currentTimeMillis()
+        } catch (_: ParseException) {
+            null
+        }?.coerceAtLeast(0L)
+    }
+
+    private fun endSessionLocked() {
+        val started = sessionStartedAt ?: return
+        val durationSeconds = ((System.nanoTime() - started) / 1_000_000_000L).coerceAtLeast(0L)
+        val duration = when {
+            durationSeconds < 10 -> "lt10s"
+            durationSeconds < 30 -> "10-30s"
+            durationSeconds < 60 -> "30s-1m"
+            durationSeconds < 180 -> "1-3m"
+            durationSeconds < 600 -> "3-10m"
+            durationSeconds < 1_800 -> "10-30m"
+            else -> "30m+"
+        }
+        val views = when {
+            sessionViewCount == 0 -> "0"
+            sessionViewCount == 1 -> "1"
+            sessionViewCount <= 3 -> "2-3"
+            sessionViewCount <= 6 -> "4-6"
+            sessionViewCount <= 10 -> "7-10"
+            sessionViewCount <= 20 -> "11-20"
+            else -> "21+"
+        }
+        if (!optedOut && !stopped) {
+            events.add(
+                Event(
+                    type = "session",
+                    name = "",
+                    ts = (System.currentTimeMillis() / 60_000L) * 60L,
+                    durationBucket = duration,
+                    viewsBucket = views,
+                    features = sessionFeatures.toList().take(20),
+                    cohortHash = cohortHash(),
+                ),
+            )
+        }
+        sessionStartedAt = null
+        sessionViewCount = 0
+        sessionFeatures.clear()
+        sessionInfoNames.clear()
+    }
+
+    private fun cohortHash(): String? {
+        if (config.privacyMode != PrivacyMode.COHORT) return null
+        val identifier = synchronized(eventLock) { cohortIdentifier } ?: return null
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest((identifier + config.clientSalt).toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+    }
+
+    private fun payload(batchEvents: List<Event>): String = buildString {
+        append("{\"v\":1,\"appId\":")
+        appendJson(config.appId)
+        append(",\"env\":")
+        appendJson(config.environment.wireValue)
+        if (config.testMode) append(",\"test\":true")
+        append(",\"sdk\":{\"name\":\"periscopiq-android\",\"version\":")
+        appendJson(SDK_VERSION)
+        append("},\"privacyMode\":")
+        appendJson(config.privacyMode.wireValue)
+        append(",\"context\":{\"platform\":\"android\",\"osMajor\":")
+        append(config.osMajor)
+        append(",\"deviceClass\":")
+        appendJson(config.deviceClass.wireValue)
+        append(",\"appVersion\":")
+        appendJson(config.appVersion)
+        append(",\"locale\":")
+        appendJson(config.locale)
+        append("},\"events\":[")
+        batchEvents.forEachIndexed { index, event ->
+            if (index > 0) append(',')
+            append("{\"type\":")
+            appendJson(event.type)
+            if (event.type != "session") {
+                append(",\"name\":")
+                appendJson(event.name)
+            }
+            append(",\"ts\":")
+            append(event.ts)
+            event.params?.let { params ->
+                append(",\"params\":{")
+                params.entries.forEachIndexed { paramIndex, (key, value) ->
+                    if (paramIndex > 0) append(',')
+                    appendJson(key)
+                    append(':')
+                    appendJsonValue(value)
+                }
+                append('}')
+            }
+            event.value?.let {
+                append(",\"value\":")
+                appendJsonValue(it)
+            }
+            event.unit?.let {
+                append(",\"unit\":")
+                appendJson(it)
+            }
+            event.durationBucket?.let {
+                append(",\"durationBucket\":")
+                appendJson(it)
+            }
+            event.viewsBucket?.let {
+                append(",\"viewsBucket\":")
+                appendJson(it)
+            }
+            event.features?.takeIf { it.isNotEmpty() }?.let { features ->
+                append(",\"features\":[")
+                features.forEachIndexed { featureIndex, feature ->
+                    if (featureIndex > 0) append(',')
+                    appendJson(feature)
+                }
+                append(']')
+            }
+            event.cohortHash?.let {
+                append(",\"cohortHash\":")
+                appendJson(it)
+            }
+            append('}')
+        }
+        append("]}")
+    }
+
+    private fun StringBuilder.appendJsonValue(value: Any) {
+        when (value) {
+            is String -> appendJson(value)
+            is Boolean -> append(value)
+            is Number -> append(value.toString())
+            else -> error("unsupported JSON value")
+        }
+    }
+
+    private fun StringBuilder.appendJson(value: String) {
+        append('"')
+        value.forEach { char ->
+            when (char) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\b' -> append("\\b")
+                '\u000c' -> append("\\f")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (char.code < 0x20) {
+                    append("\\u%04x".format(char.code))
+                } else {
+                    append(char)
+                }
+            }
+        }
+        append('"')
+    }
+
+    private fun validName(name: String): Boolean = EVENT_NAME.matches(name) && !name.startsWith("app.")
+
+    private fun validNumber(value: Double): Boolean =
+        value.isFinite() && (abs(value) <= 1e12) && (!value.isInteger() || abs(value) < 16_777_216)
+
+    private fun Double.isInteger(): Boolean = this % 1.0 == 0.0
+
+    private fun invalid(message: String) {
+        if (config.debug) config.diagnostic(message)
+    }
+}
