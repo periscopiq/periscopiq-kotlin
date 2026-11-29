@@ -3,9 +3,11 @@ package com.periscopiq.android
 import java.io.File
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -59,6 +61,7 @@ class ConformanceTest {
         debug: Boolean = false,
         debugBuild: Boolean = false,
         instrumentationTest: Boolean = false,
+        locale: String = "en-US",
     ) = AndroidSdkConfig(
         appId = appId,
         ingestKey = "pq_ing_production_123456789012345678901234",
@@ -66,7 +69,7 @@ class ConformanceTest {
         endpoint = "https://ingest.example.test/v1/ingest",
         batchSize = batchSize,
         privacyMode = privacyMode,
-        locale = "en-US",
+        locale = locale,
         osMajor = 14,
         deviceClass = DeviceClass.PHONE,
         debug = debug,
@@ -97,35 +100,140 @@ class ConformanceTest {
     }
 
     @Test
-    fun `device locales reduce to language and optional alpha region`() {
+    fun `device locales preserve scripts and only include ISO alpha regions`() {
         assertEquals("en-US", normalizeDeviceLocale(Locale.forLanguageTag("en-US-u-mu-celsius")))
         assertEquals("es", normalizeDeviceLocale(Locale.forLanguageTag("es-419")))
+        assertEquals(
+            "zh-Hant-TW",
+            normalizeDeviceLocale(
+                Locale.Builder().setLanguage("zh").setScript("Hant").setRegion("TW").build(),
+            ),
+        )
+        assertEquals(
+            "zh-Hant",
+            normalizeDeviceLocale(Locale.Builder().setLanguage("zh").setScript("Hant").build()),
+        )
         assertEquals("und", normalizeDeviceLocale(Locale.ROOT))
     }
 
     @Test
-    fun `background flush reports unexpected transport failures without escaping`() = runBlocking {
-        val reported = CompletableDeferred<String>()
+    fun `configuration accepts script locale and rejects non ISO region`() {
+        assertEquals("zh-Hant-TW", config().copy(locale = "zh-Hant-TW").locale)
+        assertFailsWith<IllegalArgumentException> { config().copy(locale = "en-ZZ") }
+        assertFailsWith<IllegalArgumentException> {
+            config().copy(endpoint = "https:///v1/ingest")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            config().copy(endpoint = "/v1/ingest")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            config().copy(ingestKey = "pq_ing_valid\r\nX-Injected: value")
+        }
+    }
+
+    @Test
+    fun `HTTP transport rejects insecure endpoints before connecting`() = runBlocking {
+        assertFailsWith<IllegalArgumentException> {
+            HttpIngestTransport().send(
+                endpoint = "http://ingest.example.test/v1/ingest",
+                ingestKey = "pq_ing_production_123456789012345678901234",
+                idempotencyKey = "request-id",
+                body = "{}",
+            )
+        }
+        Unit
+    }
+
+    @Test
+    fun `background flush retries unexpected transport failures without escaping`() = runBlocking {
+        val attempts = AtomicInteger()
+        val fifthAttempt = CompletableDeferred<Unit>()
         val transport = object : IngestTransport {
             override suspend fun send(
                 endpoint: String,
                 ingestKey: String,
                 idempotencyKey: String,
                 body: String,
-            ): IngestResponse = throw SecurityException("transport unavailable")
+            ): IngestResponse {
+                if (attempts.incrementAndGet() == 5) fifthAttempt.complete(Unit)
+                throw SecurityException("transport unavailable")
+            }
         }
         val sdk = PeriscopIQ(
-            config(batchSize = 1).copy(
-                diagnostic = { message -> reported.complete(message) },
-            ),
+            config(batchSize = 1),
             transport,
+            wait = {},
         )
         try {
             sdk.event("background_failure")
-            assertEquals(
-                "background flush failed",
-                withTimeout(1_000) { reported.await() },
-            )
+            withTimeout(1_000) { fifthAttempt.await() }
+            assertEquals(5, attempts.get())
+        } finally {
+            sdk.close()
+        }
+    }
+
+    @Test
+    fun `foreground flush contains unexpected transport and diagnostic failures`() = runBlocking {
+        val callbackFailureSdk = PeriscopIQ(
+            config(debug = true).copy(diagnostic = { error("diagnostic callback failure") }),
+            ScriptedTransport(),
+        )
+        try {
+            callbackFailureSdk.event("invalid name")
+        } finally {
+            callbackFailureSdk.close()
+        }
+
+        val transport = ScriptedTransport(
+            mutableListOf<Any>(SecurityException("transport unavailable"), IngestResponse(202)),
+        )
+        val sdk = PeriscopIQ(config(), transport, wait = {})
+        try {
+            sdk.event("foreground_failure")
+            sdk.flush()
+            assertEquals(2, transport.requests.size)
+            assertEquals(transport.requests[0].body, transport.requests[1].body)
+        } finally {
+            sdk.close()
+        }
+    }
+
+    @Test
+    fun `queued payload snapshots caller parameters and preserves the payload shape`() = runBlocking {
+        val transport = ScriptedTransport()
+        val sdk = PeriscopIQ(config(locale = "zh-Hant-TW"), transport)
+        val params = mutableMapOf<String, Any>("plan" to "pro")
+        try {
+            sdk.event("checkout_completed", params = params)
+            params["plan"] = "changed"
+            params["late"] = "added"
+            sdk.flush()
+
+            val body = transport.requests.single().body
+            assertTrue(body.startsWith("{\"v\":1,\"appId\":\"$appId\",\"env\":\"production\""))
+            assertTrue(body.contains("\"context\":{\"platform\":\"android\",\"osMajor\":14"))
+            assertTrue(body.contains("\"locale\":\"zh-Hant-TW\""))
+            assertTrue(body.contains("\"events\":[{\"type\":\"event\",\"name\":\"checkout_completed\""))
+            assertTrue(body.contains("\"params\":{\"plan\":\"pro\"}"))
+            assertFalse(body.contains("changed"))
+            assertFalse(body.contains("\"late\""))
+            assertFalse(body.contains("\"ip\""))
+            assertFalse(body.contains("deviceId"))
+            assertFalse(body.contains("sessionId"))
+        } finally {
+            sdk.close()
+        }
+    }
+
+    @Test
+    fun `repeated foreground transitions do not grow the event queue without bound`() = runBlocking {
+        val transport = ScriptedTransport()
+        val sdk = PeriscopIQ(config(batchSize = 100), transport, wait = {})
+        try {
+            repeat(1_000) { sdk.onProcessForeground() }
+            sdk.flush()
+            assertEquals(72, eventCount(transport.requests.single().body))
         } finally {
             sdk.close()
         }
@@ -147,7 +255,10 @@ class ConformanceTest {
         val transport = ScriptedTransport()
         val sdk = PeriscopIQ(config(batchSize = batchSize), transport)
         try {
-            repeat(inputEvents) { sdk.event("event_$it") }
+            repeat(inputEvents) {
+                sdk.event("event_$it")
+                if ((it + 1) % batchSize == 0) sdk.flush()
+            }
             sdk.flush()
 
             assertEquals(expectedBatches, transport.requests.map { eventCount(it.body) })
@@ -306,6 +417,28 @@ class ConformanceTest {
             val body = transport.requests.single().body
             assertEquals(1, Regex(""""type":"info"""").findAll(body).count())
             assertEquals(1, Regex(""""type":"session"""").findAll(body).count())
+        } finally {
+            sdk.close()
+        }
+    }
+
+    @Test
+    fun `user identifier updates are bounded and cleared on opt out`() = runBlocking {
+        val transport = ScriptedTransport()
+        val sdk = PeriscopIQ(config(privacyMode = PrivacyMode.COHORT), transport)
+        try {
+            sdk.setUserIdentifier("000102030405060708090a0b0c0d0e0f")
+            sdk.optOut()
+            sdk.optIn()
+            sdk.event("after_opt_in")
+            sdk.flush()
+            assertFalse(transport.requests.single().body.contains("d65df89f702eec58"))
+
+            sdk.setUserIdentifier("x".repeat(257))
+            sdk.event("after_invalid_identifier")
+            sdk.flush()
+            assertEquals(2, transport.requests.size)
+            assertTrue(transport.requests.all { it.body.contains("\"cohortHash\"") })
         } finally {
             sdk.close()
         }

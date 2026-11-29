@@ -10,9 +10,9 @@ adding an Android runtime dependency. It uses Kotlin coroutines for its bounded,
 buffer and batching. It has no SharedPreferences, file, advertising-ID, or device-ID integration.
 The host app owns persisted opt-out preferences and any identity used for Cohort mode.
 
-## Install from source
+## Build from source
 
-Requires JDK 17+. Clone, then publish to your local Maven repository:
+Requires JDK 17+. Clone the repository and build the SDK:
 
 ```sh
 git clone https://github.com/periscopiq/periscopiq-kotlin
@@ -20,6 +20,7 @@ cd periscopiq-kotlin
 ./gradlew build
 ```
 
+This builds the SDK and runs its tests; it does not install the artifact into a local Maven repository.
 The coordinates intended for release are `com.periscopiq:android-sdk:0.1.0`; they do not resolve yet.
 See the source in `src/main/kotlin/com/periscopiq/android/PeriscopIQ.kt` and
 `src/test/kotlin/.../QuickstartExampleTest.kt` for minimal usage.
@@ -35,24 +36,35 @@ and exercises batching, retry, timeout, retry-limit, opt-out, privacy-mode and p
 with an in-memory transport. It never contacts ingest. The production-source privacy guard runs as a
 unit test in `./gradlew build`. The Android instrumentation storage guard is in
 `sample/src/androidTest` and is not run in CI.
+The G6 production-source guard runs in the unit-test suite on pull requests and pushes to `main`.
 
 ## Store privacy labels (draft — pending legal review)
 
 SDK contribution only; the host app's own collection and sharing practices are separate.
 
 - **Google Play Data safety:** App activity → App interactions; Diagnostics only when enabled.
-  SDK data is collected, not shared. Details:
+  SDK data is not shared and the SDK does not collect device, advertising, or vendor identifiers.
+  Optional Cohort mode hashes an app-provided identifier; its label classification needs legal review.
+  Details:
   [Google Play Data safety](https://docs.periscopiq.com/privacy/google-play-data-safety/).
-- **Apple privacy labels:** Product Interaction; Diagnostics only when enabled. Data Not Linked to
-  You; not used for tracking; no App Tracking Transparency (ATT). Details:
+- **Apple privacy labels:** Product Interaction; Diagnostics only when enabled. Not Linked to You;
+  not used for tracking; no App Tracking Transparency (ATT). Optional Cohort mode hashes an
+  app-provided identifier, so its label classification needs legal review. Details:
   [Apple privacy labels](https://docs.periscopiq.com/privacy/privacy-labels/).
+
+These are draft SDK-contribution labels pending legal review; Zero-ID is the default.
 
 ## Android process lifecycle
 
 Keep the SDK instance process-scoped. Observe `ProcessLifecycleOwner` in the host app: call
 `onProcessForeground()` on `ON_START`, and `onProcessBackground()` on `ON_STOP`. The latter closes
 the volatile session and attempts a flush; no session or event state is persisted. The SDK does not
-read Android IDs, `SharedPreferences`, raw user-agent data, or IP/network-derived location.
+read Android IDs, `SharedPreferences`, raw user-agent data, or IP addresses, and does not derive
+location from IP. Its event payload includes only the device locale (language,
+script when present, and a valid ISO alpha-2 region when available); with no region, the region is
+omitted so the server can use Cloudflare `cf.country`. The ingest server necessarily receives the
+network connection's source address, but the SDK does not read or add that address to event data.
+The host app must declare Android's `INTERNET` permission to use the built-in HTTPS transport.
 
 Zero-ID is the default and does not access or derive any identifier. In Cohort mode, the default
 source is the static, deliberately non-unique string `android:<appVersion>`; an app may provide an

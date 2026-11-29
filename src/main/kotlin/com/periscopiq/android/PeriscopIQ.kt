@@ -1,9 +1,8 @@
 package com.periscopiq.android
 
 import java.net.HttpURLConnection
-import java.io.IOException
 import java.net.URI
-import java.net.URL
+import java.net.URISyntaxException
 import java.security.MessageDigest
 import java.text.ParseException
 import java.text.SimpleDateFormat
@@ -30,19 +29,50 @@ private const val MAX_EVENTS = 100
 private const val MAX_QUEUE_BATCHES = 10
 private const val MAX_EVENT_BYTES_ESTIMATE = 8 * 1024
 private const val MAX_ATTEMPTS = 5
+private const val MAX_SESSION_INFO_NAMES = 100
 private val APP_ID = Regex("^app_[A-Za-z0-9_-]{8,64}$")
+private val INGEST_KEY = Regex("^[A-Za-z0-9._~+/-]+=*$")
 private val EVENT_NAME = Regex("^[a-z][a-z0-9_.]{0,63}$")
 private val LOCALE_LANGUAGE = Regex("^[a-z]{2,3}$")
 private val LOCALE_REGION = Regex("^[A-Z]{2}$")
+private val LOCALE_SCRIPT = Regex("^[A-Z][a-z]{3}$")
+private val ISO_REGIONS = Locale.getISOCountries().toSet()
+private val LOCALE_TAG = Regex("^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2})?$")
 private val SEMVER = Regex(
     "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
 )
 
+private fun parseIngestEndpoint(endpoint: String): URI {
+    require(endpoint.length <= 2_048) { "invalid endpoint" }
+    val uri = try {
+        URI(endpoint)
+    } catch (error: URISyntaxException) {
+        throw IllegalArgumentException("invalid endpoint", error)
+    }
+    require(
+        !uri.isOpaque &&
+            uri.scheme?.equals("https", ignoreCase = true) == true &&
+            !uri.host.isNullOrBlank() &&
+            uri.userInfo == null &&
+            (uri.port == -1 || uri.port in 1..65_535),
+    ) {
+        "endpoint must be HTTPS without embedded credentials"
+    }
+    require(uri.path == "/v1/ingest") { "endpoint must target /v1/ingest" }
+    require(uri.rawQuery == null && uri.rawFragment == null) {
+        "endpoint must not contain a query or fragment"
+    }
+    return uri
+}
+
 internal fun normalizeDeviceLocale(locale: Locale = Locale.getDefault()): String {
     val language = locale.language.lowercase(Locale.ROOT)
     if (!LOCALE_LANGUAGE.matches(language)) return "und"
+    val script = locale.script.takeIf(LOCALE_SCRIPT::matches)
+        ?.replaceFirstChar { it.uppercase(Locale.ROOT) }
     val region = locale.country.uppercase(Locale.ROOT)
-    return if (LOCALE_REGION.matches(region)) "$language-$region" else language
+        .takeIf { LOCALE_REGION.matches(it) && it in ISO_REGIONS }
+    return listOfNotNull(language, script, region).joinToString("-")
 }
 
 public enum class PrivacyMode(public val wireValue: String) {
@@ -86,22 +116,17 @@ public data class AndroidSdkConfig(
 ) {
     init {
         require(APP_ID.matches(appId)) { "invalid appId" }
-        require(ingestKey.isNotBlank()) { "ingestKey required" }
-        require(SEMVER.matches(appVersion)) { "invalid appVersion" }
-        val parsedEndpoint = URI(endpoint)
-        require(parsedEndpoint.scheme == "https" && parsedEndpoint.userInfo == null) {
-            "endpoint must be HTTPS without embedded credentials"
-        }
-        require(parsedEndpoint.path == "/v1/ingest") { "endpoint must target /v1/ingest" }
-        require(parsedEndpoint.rawQuery == null && parsedEndpoint.rawFragment == null) {
-            "endpoint must not contain a query or fragment"
-        }
+        require(ingestKey.length <= 512 && INGEST_KEY.matches(ingestKey)) { "invalid ingestKey" }
+        require(appVersion.length <= 128 && SEMVER.matches(appVersion)) { "invalid appVersion" }
+        parseIngestEndpoint(endpoint)
         require(batchSize in 1..MAX_EVENTS) { "batchSize must be between 1 and $MAX_EVENTS" }
         require(flushIntervalSeconds in 1..600) { "flushIntervalSeconds must be between 1 and 600" }
         require(osMajor in 0..999) { "invalid osMajor" }
-        require(Regex("^[a-z]{2,3}(?:-[A-Za-z]{2,4}){0,3}$").matches(locale)) {
+        require(LOCALE_TAG.matches(locale)) {
             "invalid locale"
         }
+        val region = locale.substringAfterLast('-', "")
+        require(region.length != 2 || region in ISO_REGIONS) { "invalid locale region" }
         require(clientSalt.length <= 64) { "clientSalt must be at most 64 characters" }
     }
 
@@ -130,7 +155,7 @@ public class HttpIngestTransport : IngestTransport {
         idempotencyKey: String,
         body: String,
     ): IngestResponse = withContext(Dispatchers.IO) {
-        val connection = URL(endpoint).openConnection() as HttpURLConnection
+        val connection = parseIngestEndpoint(endpoint).toURL().openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
             connection.connectTimeout = 10_000
@@ -216,15 +241,13 @@ public class PeriscopIQ(
     }
 
     public fun view(name: String, ts: Long? = null, params: Map<String, Any>? = null) {
-        if (!record("view", name, ts, params)) return
-        synchronized(eventLock) {
+        record("view", name, ts, params) {
             if (sessionStartedAt != null) sessionViewCount += 1
         }
     }
 
     public fun feature(name: String, ts: Long? = null, params: Map<String, Any>? = null) {
-        if (!record("feature", name, ts, params)) return
-        synchronized(eventLock) {
+        record("feature", name, ts, params) {
             if (sessionStartedAt != null && sessionFeatures.size < 20) sessionFeatures.add(name)
         }
     }
@@ -272,17 +295,23 @@ public class PeriscopIQ(
         val eventTs = timestamp(ts) ?: return
         synchronized(eventLock) {
             if (optedOut || stopped) return
-            if (sessionStartedAt != null && !sessionInfoNames.add(name)) return
+            if (sessionStartedAt != null) {
+                if (name in sessionInfoNames) return
+                if (sessionInfoNames.size < MAX_SESSION_INFO_NAMES) sessionInfoNames.add(name)
+            }
+            enqueue(Event("info", name, eventTs, value = value, cohortHash = cohortHash()))
         }
-        enqueue(Event("info", name, eventTs, value = value, cohortHash = cohortHash()))
     }
 
     public fun setUserIdentifier(identifier: String?) {
-        check(config.privacyMode == PrivacyMode.COHORT) {
-            "setUserIdentifier is available only in Cohort mode"
+        if (config.privacyMode != PrivacyMode.COHORT) {
+            return invalid("setUserIdentifier is available only in Cohort mode")
         }
-        require(identifier == null || identifier.isNotEmpty()) { "identifier must not be empty" }
+        if (identifier != null && (identifier.isEmpty() || identifier.length > 256)) {
+            return invalid("invalid user identifier")
+        }
         synchronized(eventLock) {
+            if (optedOut || stopped) return
             cohortIdentifier = identifier ?: "android:${config.appVersion}"
         }
     }
@@ -321,6 +350,11 @@ public class PeriscopIQ(
         optedOut = true
         synchronized(eventLock) {
             events.clear()
+            cohortIdentifier = if (config.privacyMode == PrivacyMode.COHORT) {
+                "android:${config.appVersion}"
+            } else {
+                null
+            }
             sessionStartedAt = null
             sessionViewCount = 0
             sessionFeatures.clear()
@@ -333,11 +367,26 @@ public class PeriscopIQ(
     }
 
     override fun close() {
+        stopped = true
+        synchronized(eventLock) {
+            events.clear()
+            cohortIdentifier = null
+            sessionStartedAt = null
+            sessionViewCount = 0
+            sessionFeatures.clear()
+            sessionInfoNames.clear()
+        }
         flushJob?.cancel()
         scope.coroutineContext[Job]?.cancel()
     }
 
-    private fun record(type: String, name: String, ts: Long?, params: Map<String, Any>?): Boolean {
+    private fun record(
+        type: String,
+        name: String,
+        ts: Long?,
+        params: Map<String, Any>?,
+        onAccepted: () -> Unit = {},
+    ): Boolean {
         if (!validName(name) || name.startsWith("app.")) {
             invalid("bad name")
             return false
@@ -345,7 +394,13 @@ public class PeriscopIQ(
         val validatedParams = checkedParams(params)
         if (params != null && validatedParams == null) return false
         val eventTs = timestamp(ts) ?: return false
-        return enqueue(Event(type, name, eventTs, validatedParams, cohortHash = cohortHash()))
+        synchronized(eventLock) {
+            if (!enqueue(Event(type, name, eventTs, validatedParams, cohortHash = cohortHash()))) {
+                return false
+            }
+            onAccepted()
+            return true
+        }
     }
 
     private fun timestamp(explicit: Long?): Long? {
@@ -359,19 +414,33 @@ public class PeriscopIQ(
 
     private fun checkedParams(params: Map<String, Any>?): Map<String, Any>? {
         if (params == null) return null
-        if (params.size > 10 || params.any { (key, value) ->
+        val snapshot = LinkedHashMap<String, Any>()
+        try {
+            for ((key, value) in params) {
+                if (snapshot.size == 10) {
+                    invalid("bad params")
+                    return null
+                }
+                snapshot[key] = value
+            }
+        } catch (_: Exception) {
+            invalid("bad params")
+            return null
+        }
+        if (snapshot.any { (key, value) ->
                 !Regex("^[A-Za-z][A-Za-z0-9_.-]{0,31}$").matches(key) ||
                     when (value) {
                         is String -> value.length > 100
                         is Boolean -> false
-                        is Number -> !validNumber(value.toDouble())
+                        is Byte, is Short, is Int, is Long, is Float, is Double ->
+                            !validNumber((value as Number).toDouble())
                         else -> true
                     }
             }) {
             invalid("bad params")
             return null
         }
-        return params
+        return snapshot
     }
 
     private fun enqueue(event: Event): Boolean {
@@ -382,7 +451,7 @@ public class PeriscopIQ(
                 effectiveBatchSize * (MAX_QUEUE_BATCHES - 1),
                 (MAX_BATCH_BYTES / MAX_EVENT_BYTES_ESTIMATE) * (MAX_QUEUE_BATCHES - 1),
             )
-            if (events.size > maxEvents) events.subList(0, events.size - maxEvents).clear()
+            trimEventsLocked(maxEvents)
             if (!config.captureOnly && !optedOut && events.size >= effectiveBatchSize) {
                 scope.launch { flushInBackground() }
             }
@@ -395,8 +464,8 @@ public class PeriscopIQ(
             flush()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Throwable) {
-            config.diagnostic("background flush failed")
+        } catch (_: Exception) {
+            reportDiagnostic("background flush failed")
         }
     }
 
@@ -424,7 +493,7 @@ public class PeriscopIQ(
                 transport.send(config.endpoint, config.ingestKey, batch.idempotencyKey, batch.body)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: IOException) {
+            } catch (_: Exception) {
                 if (attempt == MAX_ATTEMPTS) {
                     invalid("batch dropped after transport failures")
                     return false
@@ -435,7 +504,15 @@ public class PeriscopIQ(
             when {
                 response.status == 202 -> return true
                 response.status == 401 -> {
-                    stopped = true
+                    synchronized(eventLock) {
+                        stopped = true
+                        events.clear()
+                        cohortIdentifier = null
+                        sessionStartedAt = null
+                        sessionViewCount = 0
+                        sessionFeatures.clear()
+                        sessionInfoNames.clear()
+                    }
                     invalid("ingest key rejected")
                     return false
                 }
@@ -444,7 +521,10 @@ public class PeriscopIQ(
                 }
                 response.status >= 500 && attempt < MAX_ATTEMPTS -> wait(retryDelay(attempt))
                 response.status == 413 -> {
-                    effectiveBatchSize = maxOf(1, effectiveBatchSize / 2)
+                    synchronized(eventLock) {
+                        effectiveBatchSize = maxOf(1, effectiveBatchSize / 2)
+                        trimEventsLocked()
+                    }
                     invalid("batch rejected as too large")
                     return false
                 }
@@ -465,7 +545,7 @@ public class PeriscopIQ(
     private fun retryAfterMs(value: String?): Long? {
         if (value == null) return null
         value.toLongOrNull()?.let { seconds ->
-            if (seconds >= 0) return seconds * 1_000L
+            if (seconds >= 0) return seconds.coerceAtMost(30L) * 1_000L
         }
         return try {
             val dateFormat = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
@@ -473,7 +553,7 @@ public class PeriscopIQ(
             (dateFormat.parse(value)?.time ?: return null) - System.currentTimeMillis()
         } catch (_: ParseException) {
             null
-        }?.coerceAtLeast(0L)
+        }?.coerceIn(0L, 30_000L)
     }
 
     private fun endSessionLocked() {
@@ -509,6 +589,7 @@ public class PeriscopIQ(
                     cohortHash = cohortHash(),
                 ),
             )
+            trimEventsLocked()
         }
         sessionStartedAt = null
         sessionViewCount = 0
@@ -634,6 +715,21 @@ public class PeriscopIQ(
     private fun Double.isInteger(): Boolean = this % 1.0 == 0.0
 
     private fun invalid(message: String) {
-        if (config.debug) config.diagnostic(message)
+        if (config.debug) reportDiagnostic(message)
+    }
+
+    private fun reportDiagnostic(message: String) {
+        try {
+            config.diagnostic(message)
+        } catch (_: Exception) {
+            // A host diagnostic callback must not crash the application.
+        }
+    }
+
+    private fun trimEventsLocked(maxEvents: Int = minOf(
+        effectiveBatchSize * (MAX_QUEUE_BATCHES - 1),
+        (MAX_BATCH_BYTES / MAX_EVENT_BYTES_ESTIMATE) * (MAX_QUEUE_BATCHES - 1),
+    )) {
+        if (events.size > maxEvents) events.subList(0, events.size - maxEvents).clear()
     }
 }
