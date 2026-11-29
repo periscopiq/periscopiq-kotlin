@@ -32,8 +32,20 @@ See the source in `src/main/kotlin/com/periscopiq/android/PeriscopIQ.kt` and
 
 `ConformanceTest` reads `conformance/scenarios.json` (a vendored copy of the shared cross-SDK scenarios)
 and exercises batching, retry, timeout, retry-limit, opt-out, privacy-mode and payload-validity cases
-with an in-memory transport. It never contacts ingest. The Android instrumentation storage guard is in
+with an in-memory transport. It never contacts ingest. The production-source privacy guard runs as a
+unit test in `./gradlew build`. The Android instrumentation storage guard is in
 `sample/src/androidTest` and is not run in CI.
+
+## Store privacy labels (draft — pending legal review)
+
+SDK contribution only; the host app's own collection and sharing practices are separate.
+
+- **Google Play Data safety:** App activity → App interactions; Diagnostics only when enabled.
+  SDK data is collected, not shared. Details:
+  [Google Play Data safety](https://docs.periscopiq.com/privacy/google-play-data-safety/).
+- **Apple privacy labels:** Product Interaction; Diagnostics only when enabled. Data Not Linked to
+  You; not used for tracking; no App Tracking Transparency (ATT). Details:
+  [Apple privacy labels](https://docs.periscopiq.com/privacy/privacy-labels/).
 
 ## Android process lifecycle
 
