@@ -12,12 +12,17 @@ import java.util.UUID
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -191,7 +196,7 @@ private data class Event(
     val cohortHash: String? = null,
 )
 
-private data class Batch(val body: String, val idempotencyKey: String)
+private data class Batch(val body: String, val idempotencyKey: String, val consentGeneration: Any)
 
 /**
  * Android-compatible SDK core. It does not access Android identifiers or durable storage.
@@ -215,6 +220,10 @@ public class PeriscopIQ(
     private val eventLock = Any()
     private val flushLock = Mutex()
     private val events = ArrayList<Event>()
+    private var sessionClockNanos: () -> Long = System::nanoTime
+    private var consentGeneration: Any = Any()
+    private var activeBatch: Job? = null
+    private var processInForeground = false
     @Volatile
     private var optedOut = false
     @Volatile
@@ -253,8 +262,12 @@ public class PeriscopIQ(
     }
 
     public fun event(name: String, ts: Long? = null, params: Map<String, Any>? = null) {
-        record("event", name, ts, params)
+        tryEvent(name, ts, params)
     }
+
+    /** Returns whether the event was queued in memory, not whether it was persisted or delivered. */
+    public fun tryEvent(name: String, ts: Long? = null, params: Map<String, Any>? = null): Boolean =
+        record("event", name, ts, params)
 
     public fun value(
         name: String,
@@ -263,6 +276,7 @@ public class PeriscopIQ(
         ts: Long? = null,
         params: Map<String, Any>? = null,
     ) {
+        val generation = activeGeneration()
         if (!validName(name)) return invalid("bad name")
         if (!validNumber(value)) return invalid("bad value")
         if (unit != null && !Regex("^[a-z][a-z0-9_]{0,15}$").matches(unit)) {
@@ -271,20 +285,24 @@ public class PeriscopIQ(
         val validatedParams = checkedParams(params)
         if (params != null && validatedParams == null) return
         val eventTs = timestamp(ts) ?: return
-        enqueue(
-            Event(
-                "value",
-                name,
-                eventTs,
-                validatedParams,
-                value,
-                unit,
-                cohortHash = cohortHash(),
-            ),
-        )
+        synchronized(eventLock) {
+            if (generation == null || !isCurrentGenerationLocked(generation)) return
+            enqueue(
+                Event(
+                    "value",
+                    name,
+                    eventTs,
+                    validatedParams,
+                    value,
+                    unit,
+                    cohortHash = cohortHash(),
+                ),
+            )
+        }
     }
 
     public fun info(name: String, value: Any, ts: Long? = null) {
+        val generation = activeGeneration()
         val valid = when (value) {
             is Boolean -> true
             is String -> Regex("^[a-z0-9][a-z0-9_.-]{0,31}$").matches(value)
@@ -294,7 +312,7 @@ public class PeriscopIQ(
         if (!validName(name)) return invalid("bad name")
         val eventTs = timestamp(ts) ?: return
         synchronized(eventLock) {
-            if (optedOut || stopped) return
+            if (generation == null || !isCurrentGenerationLocked(generation)) return
             if (sessionStartedAt != null) {
                 if (name in sessionInfoNames) return
                 if (sessionInfoNames.size < MAX_SESSION_INFO_NAMES) sessionInfoNames.add(name)
@@ -304,6 +322,7 @@ public class PeriscopIQ(
     }
 
     public fun setUserIdentifier(identifier: String?) {
+        val generation = activeGeneration()
         if (config.privacyMode != PrivacyMode.COHORT) {
             return invalid("setUserIdentifier is available only in Cohort mode")
         }
@@ -311,7 +330,7 @@ public class PeriscopIQ(
             return invalid("invalid user identifier")
         }
         synchronized(eventLock) {
-            if (optedOut || stopped) return
+            if (generation == null || !isCurrentGenerationLocked(generation)) return
             cohortIdentifier = identifier ?: "android:${config.appVersion}"
         }
     }
@@ -319,17 +338,18 @@ public class PeriscopIQ(
     /** Call on the Android process foreground transition; all session state stays in memory. */
     public fun onProcessForeground() {
         synchronized(eventLock) {
+            if (stopped) return
+            processInForeground = true
+            if (optedOut) return
             if (sessionStartedAt != null) endSessionLocked()
-            sessionStartedAt = System.nanoTime()
-            sessionViewCount = 0
-            sessionFeatures.clear()
-            sessionInfoNames.clear()
+            startSessionLocked()
         }
     }
 
     /** Call on the Android process background transition to close the session and flush it. */
     public suspend fun onProcessBackground() {
         synchronized(eventLock) {
+            processInForeground = false
             if (sessionStartedAt != null) endSessionLocked()
         }
         flush()
@@ -338,17 +358,19 @@ public class PeriscopIQ(
     public suspend fun flush() {
         if (config.captureOnly || optedOut || stopped) return
         flushLock.withLock {
-            while (!optedOut && !stopped) {
-                val batch = synchronized(eventLock) { takeBatch() } ?: return
-                val accepted = send(batch)
-                if (!accepted) continue
+            while (true) {
+                val batch = synchronized(eventLock) {
+                    if (optedOut || stopped) null else takeBatch()
+                } ?: return
+                send(batch)
             }
         }
     }
 
     public fun optOut() {
-        optedOut = true
-        synchronized(eventLock) {
+        val batchToCancel = synchronized(eventLock) {
+            optedOut = true
+            consentGeneration = Any()
             events.clear()
             cohortIdentifier = if (config.privacyMode == PrivacyMode.COHORT) {
                 "android:${config.appVersion}"
@@ -359,23 +381,33 @@ public class PeriscopIQ(
             sessionViewCount = 0
             sessionFeatures.clear()
             sessionInfoNames.clear()
+            activeBatch
         }
+        batchToCancel?.cancel()
     }
 
     public fun optIn() {
-        optedOut = false
+        synchronized(eventLock) {
+            if (!optedOut || stopped) return
+            optedOut = false
+            if (processInForeground) startSessionLocked()
+        }
     }
 
     override fun close() {
-        stopped = true
-        synchronized(eventLock) {
+        val batchToCancel = synchronized(eventLock) {
+            stopped = true
+            consentGeneration = Any()
             events.clear()
             cohortIdentifier = null
             sessionStartedAt = null
             sessionViewCount = 0
             sessionFeatures.clear()
             sessionInfoNames.clear()
+            processInForeground = false
+            activeBatch
         }
+        batchToCancel?.cancel()
         flushJob?.cancel()
         scope.coroutineContext[Job]?.cancel()
     }
@@ -387,6 +419,7 @@ public class PeriscopIQ(
         params: Map<String, Any>?,
         onAccepted: () -> Unit = {},
     ): Boolean {
+        val generation = activeGeneration()
         if (!validName(name) || name.startsWith("app.")) {
             invalid("bad name")
             return false
@@ -395,6 +428,7 @@ public class PeriscopIQ(
         if (params != null && validatedParams == null) return false
         val eventTs = timestamp(ts) ?: return false
         synchronized(eventLock) {
+            if (generation == null || !isCurrentGenerationLocked(generation)) return false
             if (!enqueue(Event(type, name, eventTs, validatedParams, cohortHash = cohortHash()))) {
                 return false
             }
@@ -402,6 +436,13 @@ public class PeriscopIQ(
             return true
         }
     }
+
+    private fun activeGeneration(): Any? = synchronized(eventLock) {
+        if (optedOut || stopped) null else consentGeneration
+    }
+
+    private fun isCurrentGenerationLocked(generation: Any): Boolean =
+        !optedOut && !stopped && consentGeneration === generation
 
     private fun timestamp(explicit: Long?): Long? {
         val current = explicit ?: (System.currentTimeMillis() / 60_000L) * 60L
@@ -483,17 +524,65 @@ public class PeriscopIQ(
             return takeBatch()
         }
         events.subList(0, count).clear()
-        return Batch(body, UUID.randomUUID().toString())
+        return Batch(body, UUID.randomUUID().toString(), consentGeneration)
     }
 
-    private suspend fun send(batch: Batch): Boolean {
+    private suspend fun send(batch: Batch): Boolean = supervisorScope {
+        val sending = async(start = CoroutineStart.LAZY) { sendAttempts(batch) }
+        val registered = synchronized(eventLock) {
+            if (!isCurrentGenerationLocked(batch.consentGeneration)) {
+                false
+            } else {
+                activeBatch = sending
+                true
+            }
+        }
+        if (!registered) {
+            sending.cancel()
+            return@supervisorScope false
+        }
+        try {
+            sending.start()
+            sending.await()
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (synchronized(eventLock) { isCurrentGenerationLocked(batch.consentGeneration) }) {
+                throw cancelled
+            }
+            false
+        } finally {
+            synchronized(eventLock) {
+                if (activeBatch === sending) activeBatch = null
+            }
+        }
+    }
+
+    private suspend fun sendAttempt(batch: Batch): IngestResponse? = supervisorScope {
+        val attempt = synchronized(eventLock) {
+            if (!isActive || !isCurrentGenerationLocked(batch.consentGeneration)) {
+                null
+            } else {
+                // Invoke the transport before releasing the consent lock; Default makes the
+                // built-in transport dispatch its blocking I/O instead of holding the lock.
+                async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                    currentCoroutineContext().ensureActive()
+                    transport.send(config.endpoint, config.ingestKey, batch.idempotencyKey, batch.body)
+                }
+            }
+        } ?: return@supervisorScope null
+        attempt.await()
+    }
+
+    private suspend fun sendAttempts(batch: Batch): Boolean {
         for (attempt in 1..MAX_ATTEMPTS) {
-            if (optedOut || stopped) return false
             val response = try {
-                transport.send(config.endpoint, config.ingestKey, batch.idempotencyKey, batch.body)
+                sendAttempt(batch) ?: return false
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
+                if (!synchronized(eventLock) { isCurrentGenerationLocked(batch.consentGeneration) }) {
+                    return false
+                }
                 if (attempt == MAX_ATTEMPTS) {
                     invalid("batch dropped after transport failures")
                     return false
@@ -501,19 +590,28 @@ public class PeriscopIQ(
                 wait(retryDelay(attempt))
                 continue
             }
+            if (!synchronized(eventLock) { isCurrentGenerationLocked(batch.consentGeneration) }) {
+                return false
+            }
             when {
                 response.status == 202 -> return true
                 response.status == 401 -> {
-                    synchronized(eventLock) {
-                        stopped = true
-                        events.clear()
-                        cohortIdentifier = null
-                        sessionStartedAt = null
-                        sessionViewCount = 0
-                        sessionFeatures.clear()
-                        sessionInfoNames.clear()
+                    val rejected = synchronized(eventLock) {
+                        if (!isCurrentGenerationLocked(batch.consentGeneration)) {
+                            false
+                        } else {
+                            stopped = true
+                            events.clear()
+                            cohortIdentifier = null
+                            sessionStartedAt = null
+                            sessionViewCount = 0
+                            sessionFeatures.clear()
+                            sessionInfoNames.clear()
+                            processInForeground = false
+                            true
+                        }
                     }
-                    invalid("ingest key rejected")
+                    if (rejected) invalid("ingest key rejected")
                     return false
                 }
                 response.status == 429 && attempt < MAX_ATTEMPTS -> {
@@ -521,11 +619,16 @@ public class PeriscopIQ(
                 }
                 response.status >= 500 && attempt < MAX_ATTEMPTS -> wait(retryDelay(attempt))
                 response.status == 413 -> {
-                    synchronized(eventLock) {
-                        effectiveBatchSize = maxOf(1, effectiveBatchSize / 2)
-                        trimEventsLocked()
+                    val adapted = synchronized(eventLock) {
+                        if (!isCurrentGenerationLocked(batch.consentGeneration)) {
+                            false
+                        } else {
+                            effectiveBatchSize = maxOf(1, effectiveBatchSize / 2)
+                            trimEventsLocked()
+                            true
+                        }
                     }
-                    invalid("batch rejected as too large")
+                    if (adapted) invalid("batch rejected as too large")
                     return false
                 }
                 else -> {
@@ -556,9 +659,16 @@ public class PeriscopIQ(
         }?.coerceIn(0L, 30_000L)
     }
 
+    private fun startSessionLocked() {
+        sessionStartedAt = sessionClockNanos()
+        sessionViewCount = 0
+        sessionFeatures.clear()
+        sessionInfoNames.clear()
+    }
+
     private fun endSessionLocked() {
         val started = sessionStartedAt ?: return
-        val durationSeconds = ((System.nanoTime() - started) / 1_000_000_000L).coerceAtLeast(0L)
+        val durationSeconds = ((sessionClockNanos() - started) / 1_000_000_000L).coerceAtLeast(0L)
         val duration = when {
             durationSeconds < 10 -> "lt10s"
             durationSeconds < 30 -> "10-30s"

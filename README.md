@@ -25,6 +25,20 @@ The coordinates intended for release are `com.periscopiq:android-sdk:0.1.0`; the
 See the source in `src/main/kotlin/com/periscopiq/android/PeriscopIQ.kt` and
 `src/test/kotlin/.../QuickstartExampleTest.kt` for minimal usage.
 
+## Event acceptance
+
+`event(name, ts, params)` keeps its existing `Unit` return. For callers that need an acceptance
+result, `tryEvent(name: String, ts: Long? = null, params: Map<String, Any>? = null): Boolean`
+returns `true` when the validated event has been inserted into the bounded in-memory queue while
+the SDK is active and the current consent generation is enabled. It returns `false` for invalid
+input, opt-out, a stopped SDK (including after HTTP 401 or `close()`), or consent changing while the
+event is being validated.
+
+Acceptance means **queued, not delivered or persisted**. The event may subsequently be evicted,
+discarded, or cleared by opt-out or close, including before the caller observes the result.
+Capture-only configurations can return `true` even though they never transmit. A host that persists
+a marker after acceptance must account for the possibility that the accepted event is later lost.
+
 ## Tests
 
 ```sh
@@ -37,6 +51,10 @@ with an in-memory transport. It never contacts ingest. The production-source pri
 unit test in `./gradlew build`. The Android instrumentation storage guard is in
 `sample/src/androidTest` and is not run in CI.
 The G6 production-source guard runs in the unit-test suite on pull requests and pushes to `main`.
+`ConsentLifecycleTest` exercises in-flight and delayed retries, stale responses, concurrent event
+validation, cancellation, and foreground session timing with deterministic transport and clock gates.
+`EventAcceptanceTest` checks `tryEvent` acceptance, invalid input, opt-out, stopped SDKs, capture-only
+behavior, and a consent change during validation.
 
 ## Store privacy labels (draft — pending legal review)
 
@@ -58,9 +76,26 @@ These are draft SDK-contribution labels pending legal review; Zero-ID is the def
 
 Keep the SDK instance process-scoped. Observe `ProcessLifecycleOwner` in the host app: call
 `onProcessForeground()` on `ON_START`, and `onProcessBackground()` on `ON_STOP`. The latter closes
-the volatile session and attempts a flush; no session or event state is persisted. The SDK does not
-read Android IDs, `SharedPreferences`, raw user-agent data, or IP addresses, and does not derive
-location from IP. Its event payload includes only the device locale (language,
+the volatile session and attempts a flush; no session or event state is persisted. Forward these
+transitions while opted out too, so the SDK knows whether the process is foregrounded when consent
+resumes. Foregrounding while opted out does not start a session. `optIn()` starts a fresh session
+only when returning from opt-out while the process is foregrounded; repeated `optIn()` calls do
+not reset it. If the process is in the background, the next foreground transition starts the session.
+
+The host must restore its persisted preference and call `optOut()` before recording events or
+forwarding lifecycle transitions when the user has not consented. `optOut()` clears buffered events
+and session state, resets any app-provided Cohort source, invalidates the previous consent
+generation, and requests cancellation of its active batch and retry delay. Re-enabling consent
+cannot revive a previous batch, a queued event, an event still being validated, or a stale response.
+An already-started request may still reach ingest: blocking `HttpURLConnection` I/O cannot always
+be interrupted, and a delivered request cannot be recalled. A non-cooperative in-flight transport
+can also delay new batches until it completes. Custom `IngestTransport.send` implementations should
+suspend before blocking I/O, honor cancellation, and use finite timeouts. The SDK fences its own
+attempts; a custom transport must not independently retry after cancellation. Invocation is serialized
+with consent changes so synchronous blocking before the first suspension can delay `optOut()`.
+
+The SDK does not read Android IDs, `SharedPreferences`, raw user-agent data, or IP addresses, and
+does not derive location from IP. Its event payload includes only the device locale (language,
 script when present, and a valid ISO alpha-2 region when available); with no region, the region is
 omitted so the server can use Cloudflare `cf.country`. The ingest server necessarily receives the
 network connection's source address, but the SDK does not read or add that address to event data.
