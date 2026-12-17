@@ -49,7 +49,7 @@ a marker after acceptance must account for the possibility that the accepted eve
 and exercises batching, retry, timeout, retry-limit, opt-out, privacy-mode and payload-validity cases
 with an in-memory transport. It never contacts ingest. The production-source privacy guard runs as a
 unit test in `./gradlew build`. The Android instrumentation storage guard is in
-`sample/src/androidTest` and is not run in CI.
+`sample/app/src/androidTest` and is not run in CI.
 The G6 production-source guard runs in the unit-test suite on pull requests and pushes to `main`.
 `ConsentLifecycleTest` exercises in-flight and delayed retries, stale responses, concurrent event
 validation, cancellation, and foreground session timing with deterministic transport and clock gates.
@@ -113,8 +113,30 @@ tests. The default `testMode` follows `debugBuild`, independently of the environ
 
 ## Sample and release
 
-`sample/` is a consumer app configured to resolve `com.periscopiq:android-sdk:0.1.0` from Maven Central;
-it will only resolve after the first release, which has not happened yet. Publishing configuration is in
+The sample records three independent actions in memory and has no INTERNET permission.
+It uses this checkout via Gradle dependency substitution. With JDK 17, Android SDK 36
+and a dedicated Android API 33 phone emulator, use the following from the SDK root.
+
+```sh
+./gradlew -p sample app:assembleDebug app:assembleDebugAndroidTest
+adb -s "$SERIAL" install -r sample/app/build/outputs/apk/debug/app-debug.apk
+adb -s "$SERIAL" install -r sample/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s "$SERIAL" shell am start -W -n com.periscopiq.android.sample/.OnboardingActivity
+adb -s "$SERIAL" shell am instrument -w -e fixture true com.periscopiq.android.sample.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Set `SERIAL` to the emulator's identifier. Expect two passing tests and one
+`ONBOARDING_FIXTURE` from the synthetic 202 receiver. The fixture contains one
+`onboarding.started`, one `tutorial.completed`, one `first_export.completed` and
+one session summary. Interpret these as event counts. Zero-ID does not establish
+a unique person or an ordered conversion. Each launch starts in memory.
+
+The original capture-only test checks StrictMode on its caller thread. The mock
+receiver test exercises worker dispatch, a 401 rejection, foreground/background
+and opt-out. It does not assert that every system or worker thread is storage-free.
+Use `-PusePublishedSdk=true` to check the Maven coordinate **after** publication.
+
+Publishing configuration is in
 `publish.gradle.kts` and needs Maven Central credentials and signing keys supplied by the maintainers;
 none are included here.
 
