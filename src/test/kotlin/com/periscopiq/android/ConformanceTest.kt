@@ -432,15 +432,52 @@ class ConformanceTest {
             sdk.optIn()
             sdk.event("after_opt_in")
             sdk.flush()
-            assertFalse(transport.requests.single().body.contains("d65df89f702eec58"))
+            assertTrue(transport.requests.isEmpty())
 
             sdk.setUserIdentifier("x".repeat(257))
             sdk.event("after_invalid_identifier")
             sdk.flush()
-            assertEquals(2, transport.requests.size)
-            assertTrue(transport.requests.all { it.body.contains("\"cohortHash\"") })
+            assertTrue(transport.requests.isEmpty())
+            sdk.setUserIdentifier("approved_source")
+            sdk.event("accepted")
+            sdk.flush()
+            assertTrue(transport.requests.single().body.contains("\"cohortHash\""))
         } finally {
             sdk.close()
+        }
+    }
+
+    @Test
+    fun `missing and cleared sources never join independent client activity`() = runBlocking {
+        for (version in listOf("1.2.3", "1.2.4")) {
+            for (event in listOf("checkout", "purchase")) {
+                val receiver = ScriptedTransport()
+                val sdk = PeriscopIQ(config(privacyMode = PrivacyMode.COHORT).copy(appVersion = version), receiver)
+                try {
+                    sdk.onProcessForeground()
+                    sdk.event(event)
+                    sdk.onProcessBackground()
+                    assertTrue(receiver.requests.isEmpty())
+                    sdk.setUserIdentifier("first_source")
+                    sdk.event("pending")
+                    sdk.setUserIdentifier("replacement_source")
+                    sdk.event("accepted")
+                    sdk.flush()
+                    val body = receiver.requests.single().body
+                    assertTrue(body.contains("accepted") && body.contains("cohortHash"))
+                    assertFalse(body.contains("pending") || body.contains("_source") || body.contains(event))
+                    sdk.setUserIdentifier(null)
+                    sdk.event("after_logout")
+                    sdk.optOut()
+                    sdk.setUserIdentifier("blocked_source")
+                    sdk.optIn()
+                    sdk.event("post_withdrawal")
+                    sdk.flush()
+                    assertEquals(1, receiver.requests.size)
+                } finally {
+                    sdk.close()
+                }
+            }
         }
     }
 

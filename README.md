@@ -101,9 +101,14 @@ omitted so the server can use Cloudflare `cf.country`. The ingest server necessa
 network connection's source address, but the SDK does not read or add that address to event data.
 The host app must declare Android's `INTERNET` permission to use the built-in HTTPS transport.
 
-Zero-ID is the default and does not access or derive any identifier. In Cohort mode, the default
-source is the static, deliberately non-unique string `android:<appVersion>`; an app may provide an
-app-owned identifier with `setUserIdentifier`. The SDK hashes that source plus `clientSalt` in
+Zero-ID is the default and does not access or derive any identifier. In approved Cohort mode,
+supply a reviewed app-scoped source with `setUserIdentifier` after collection is permitted.
+Events before that decision are discarded. Debug diagnostics report `cohort_source_unavailable`.
+Passing null, replacing the source or opting out discards pending events and session state.
+Supply the source again after opt-in. In-flight requests may already have left the device.
+Older clients without a host source could share one hash across installations of a version.
+Do not compare historical unique counts or paths across this boundary without a quality note.
+The SDK hashes that source plus `clientSalt` in
 memory and sends only the 64-character hash. Do not use Android ID, advertising IDs, or device
 fingerprints as that source. The raw source is never persisted or transmitted.
 
