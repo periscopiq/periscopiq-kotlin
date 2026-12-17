@@ -238,9 +238,6 @@ public class PeriscopIQ(
     private val sessionInfoNames = HashSet<String>()
 
     init {
-        if (config.privacyMode == PrivacyMode.COHORT) {
-            cohortIdentifier = "android:${config.appVersion}"
-        }
         flushJob = scope.launch {
             while (isActive) {
                 delay(config.flushIntervalSeconds * 1_000L)
@@ -322,17 +319,29 @@ public class PeriscopIQ(
     }
 
     public fun setUserIdentifier(identifier: String?) {
-        val generation = activeGeneration()
         if (config.privacyMode != PrivacyMode.COHORT) {
             return invalid("setUserIdentifier is available only in Cohort mode")
         }
-        if (identifier != null && (identifier.isEmpty() || identifier.length > 256)) {
+        val generation = synchronized(eventLock) {
+            if (optedOut || stopped) return
+            consentGeneration
+        }
+        if (identifier != null && (identifier.isBlank() || identifier.length > 256)) {
             return invalid("invalid user identifier")
         }
-        synchronized(eventLock) {
-            if (generation == null || !isCurrentGenerationLocked(generation)) return
-            cohortIdentifier = identifier ?: "android:${config.appVersion}"
+        val stale = synchronized(eventLock) {
+            if (!isCurrentGenerationLocked(generation) || identifier == cohortIdentifier) return
+            consentGeneration = Any()
+            events.clear()
+            sessionStartedAt = null
+            sessionViewCount = 0
+            sessionFeatures.clear()
+            sessionInfoNames.clear()
+            cohortIdentifier = identifier
+            if (processInForeground && identifier != null) startSessionLocked()
+            activeBatch
         }
+        stale?.cancel()
     }
 
     /** Call on the Android process foreground transition; all session state stays in memory. */
@@ -372,11 +381,7 @@ public class PeriscopIQ(
             optedOut = true
             consentGeneration = Any()
             events.clear()
-            cohortIdentifier = if (config.privacyMode == PrivacyMode.COHORT) {
-                "android:${config.appVersion}"
-            } else {
-                null
-            }
+            cohortIdentifier = null
             sessionStartedAt = null
             sessionViewCount = 0
             sessionFeatures.clear()
@@ -438,7 +443,14 @@ public class PeriscopIQ(
     }
 
     private fun activeGeneration(): Any? = synchronized(eventLock) {
-        if (optedOut || stopped) null else consentGeneration
+        when {
+            optedOut || stopped -> null
+            config.privacyMode == PrivacyMode.COHORT && cohortIdentifier == null -> {
+                invalid("cohort_source_unavailable")
+                null
+            }
+            else -> consentGeneration
+        }
     }
 
     private fun isCurrentGenerationLocked(generation: Any): Boolean =
@@ -660,6 +672,7 @@ public class PeriscopIQ(
     }
 
     private fun startSessionLocked() {
+        if (config.privacyMode == PrivacyMode.COHORT && cohortIdentifier == null) return
         sessionStartedAt = sessionClockNanos()
         sessionViewCount = 0
         sessionFeatures.clear()
