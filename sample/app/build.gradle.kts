@@ -7,6 +7,11 @@ android {
     namespace = "com.periscopiq.android.sample"
     compileSdk = 36
 
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
     defaultConfig {
         applicationId = "com.periscopiq.android.sample"
         minSdk = 23
