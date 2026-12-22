@@ -55,6 +55,9 @@ The G6 production-source guard runs in the unit-test suite on pull requests and 
 validation, cancellation, and foreground session timing with deterministic transport and clock gates.
 `EventAcceptanceTest` checks `tryEvent` acceptance, invalid input, opt-out, stopped SDKs, capture-only
 behavior, and a consent change during validation.
+`RetryAfterQueueTest` checks bounded HTTP 429 `Retry-After` windows (delta seconds and HTTP-date),
+preservation of parked batches across long delays up to five total attempts, final-attempt blocking
+for subsequent batches, caller cancellation, and consent/cohort resets.
 
 ## Store privacy labels (draft — pending legal review)
 
