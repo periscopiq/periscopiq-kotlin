@@ -4,7 +4,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URISyntaxException
 import java.security.MessageDigest
-import java.text.ParseException
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.TimeZone
 import java.util.Locale
@@ -34,6 +34,9 @@ private const val MAX_EVENTS = 100
 private const val MAX_QUEUE_BATCHES = 10
 private const val MAX_EVENT_BYTES_ESTIMATE = 8 * 1024
 private const val MAX_ATTEMPTS = 5
+private const val MAX_RETRY_AFTER_SECONDS = 86_400L
+private const val MAX_RETRY_AFTER_MS = MAX_RETRY_AFTER_SECONDS * 1_000L
+private const val MAX_INLINE_WAIT_MS = 30_000L
 private const val MAX_SESSION_INFO_NAMES = 100
 private val APP_ID = Regex("^app_[A-Za-z0-9_-]{8,64}$")
 private val INGEST_KEY = Regex("^[A-Za-z0-9._~+/-]+=*$")
@@ -196,7 +199,13 @@ private data class Event(
     val cohortHash: String? = null,
 )
 
-private data class Batch(val body: String, val idempotencyKey: String, val consentGeneration: Any)
+private data class Batch(
+    val body: String,
+    val idempotencyKey: String,
+    val consentGeneration: Any,
+    val attempts: Int = 0,
+)
+private data class RateLimit(val batch: Batch?, val untilNanos: Long)
 
 /**
  * Android-compatible SDK core. It does not access Android identifiers or durable storage.
@@ -223,6 +232,10 @@ public class PeriscopIQ(
     private var sessionClockNanos: () -> Long = System::nanoTime
     private var consentGeneration: Any = Any()
     private var activeBatch: Job? = null
+    // Reuse the queue's one reserved in-flight slot. Guard with eventLock.
+    private var rateLimit: RateLimit? = null
+    private var retryClockNanos: () -> Long = System::nanoTime
+    private var retryWallMs: () -> Long = System::currentTimeMillis
     private var processInForeground = false
     @Volatile
     private var optedOut = false
@@ -332,6 +345,7 @@ public class PeriscopIQ(
         val stale = synchronized(eventLock) {
             if (!isCurrentGenerationLocked(generation) || identifier == cohortIdentifier) return
             consentGeneration = Any()
+            rateLimit = null
             events.clear()
             sessionStartedAt = null
             sessionViewCount = 0
@@ -371,7 +385,7 @@ public class PeriscopIQ(
                 val batch = synchronized(eventLock) {
                     if (optedOut || stopped) null else takeBatch()
                 } ?: return
-                send(batch)
+                if (!send(batch) && synchronized(eventLock) { rateLimit != null }) return
             }
         }
     }
@@ -380,6 +394,7 @@ public class PeriscopIQ(
         val batchToCancel = synchronized(eventLock) {
             optedOut = true
             consentGeneration = Any()
+            rateLimit = null
             events.clear()
             cohortIdentifier = null
             sessionStartedAt = null
@@ -403,6 +418,7 @@ public class PeriscopIQ(
         val batchToCancel = synchronized(eventLock) {
             stopped = true
             consentGeneration = Any()
+            rateLimit = null
             events.clear()
             cohortIdentifier = null
             sessionStartedAt = null
@@ -505,7 +521,8 @@ public class PeriscopIQ(
                 (MAX_BATCH_BYTES / MAX_EVENT_BYTES_ESTIMATE) * (MAX_QUEUE_BATCHES - 1),
             )
             trimEventsLocked(maxEvents)
-            if (!config.captureOnly && !optedOut && events.size >= effectiveBatchSize) {
+            val rateLimited = rateLimit?.let { retryClockNanos() - it.untilNanos < 0L } == true
+            if (!config.captureOnly && !optedOut && !rateLimited && events.size >= effectiveBatchSize) {
                 scope.launch { flushInBackground() }
             }
             return true
@@ -523,6 +540,12 @@ public class PeriscopIQ(
     }
 
     private fun takeBatch(): Batch? {
+        rateLimit?.let { pending ->
+            // Compare differences, even across a nanoTime wrap.
+            if (retryClockNanos() - pending.untilNanos < 0L) return null
+            rateLimit = null
+            if (pending.batch != null) return pending.batch
+        }
         if (events.isEmpty()) return null
         var count = minOf(events.size, effectiveBatchSize, MAX_EVENTS)
         var body = payload(events.take(count))
@@ -586,7 +609,7 @@ public class PeriscopIQ(
     }
 
     private suspend fun sendAttempts(batch: Batch): Boolean {
-        for (attempt in 1..MAX_ATTEMPTS) {
+        for (attempt in (batch.attempts + 1)..MAX_ATTEMPTS) {
             val response = try {
                 sendAttempt(batch) ?: return false
             } catch (cancelled: CancellationException) {
@@ -613,6 +636,7 @@ public class PeriscopIQ(
                             false
                         } else {
                             stopped = true
+                            rateLimit = null
                             events.clear()
                             cohortIdentifier = null
                             sessionStartedAt = null
@@ -626,8 +650,33 @@ public class PeriscopIQ(
                     if (rejected) invalid("ingest key rejected")
                     return false
                 }
-                response.status == 429 && attempt < MAX_ATTEMPTS -> {
-                    wait(retryAfterMs(response.retryAfter) ?: retryDelay(attempt))
+                response.status == 429 -> {
+                    // Preserve the serialized batch (including its original idempotency key) up to
+                    // MAX_ATTEMPTS, and always enforce the server's Retry-After window for later
+                    // batches without holding the flush mutex over extended delays.
+                    val delayMs = retryAfterMs(response.retryAfter) ?: retryDelay(attempt)
+                    val nextBatch = if (attempt < MAX_ATTEMPTS) batch.copy(attempts = attempt) else null
+                    val pending = synchronized(eventLock) {
+                        if (!isCurrentGenerationLocked(batch.consentGeneration)) return false
+                        if (nextBatch == null && delayMs == 0L) {
+                            null
+                        } else {
+                            RateLimit(nextBatch, retryClockNanos() + delayMs * 1_000_000L)
+                                .also { rateLimit = it }
+                        }
+                    }
+                    if (nextBatch == null) {
+                        invalid("batch dropped after rate limit")
+                        return false
+                    }
+                    if (delayMs > MAX_INLINE_WAIT_MS) return false
+                    // Preserve the short inline retry contract. Caller cancellation leaves
+                    // the batch available to the next flush, subject to the same deadline.
+                    wait(delayMs)
+                    synchronized(eventLock) {
+                        if (rateLimit !== pending) return false
+                        rateLimit = null
+                    }
                 }
                 response.status >= 500 && attempt < MAX_ATTEMPTS -> wait(retryDelay(attempt))
                 response.status == 413 -> {
@@ -658,17 +707,19 @@ public class PeriscopIQ(
     }
 
     private fun retryAfterMs(value: String?): Long? {
-        if (value == null) return null
-        value.toLongOrNull()?.let { seconds ->
-            if (seconds >= 0) return seconds.coerceAtMost(30L) * 1_000L
+        val raw = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (raw.all { it in '0'..'9' }) {
+            // Saturate even if the decimal string would overflow Long.
+            val seconds = raw.toLongOrNull() ?: MAX_RETRY_AFTER_SECONDS
+            return seconds.coerceAtMost(MAX_RETRY_AFTER_SECONDS) * 1_000L
         }
-        return try {
-            val dateFormat = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
-            dateFormat.timeZone = TimeZone.getTimeZone("GMT")
-            (dateFormat.parse(value)?.time ?: return null) - System.currentTimeMillis()
-        } catch (_: ParseException) {
-            null
-        }?.coerceIn(0L, 30_000L)
+        val format = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+        format.timeZone = TimeZone.getTimeZone("GMT")
+        format.isLenient = false
+        val position = ParsePosition(0)
+        val target = format.parse(raw, position)?.time ?: return null
+        if (position.index != raw.length) return null
+        return (target - retryWallMs()).coerceIn(0L, MAX_RETRY_AFTER_MS)
     }
 
     private fun startSessionLocked() {
